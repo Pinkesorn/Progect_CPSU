@@ -1,0 +1,580 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import PIL.Image
+import PIL.ImageTk
+import PIL.ImageEnhance
+import PIL.ImageDraw
+import PIL.ImageFont
+import os
+import glob
+import math
+import time
+from collections import deque
+from statistics import mode, StatisticsError
+import joblib 
+
+
+
+class GestureImageViewer:
+    def __init__(self):
+        """ตัวแสดงภาพควบคุมด้วยปุ่มลัดและท่าทาง - Image Viewer with Hotkeys and Gestures"""
+        
+        # Initialize MediaPipe
+        self.mp_hands = mp.solutions.hands
+        self.hands = self.mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=1,
+            min_detection_confidence=0.7,
+            min_tracking_confidence=0.6
+        )
+        self.mp_draw = mp.solutions.drawing_utils
+        self.MODEL = joblib.load(r'C:\Users\Pinga\Downloads\P\weight_predictor_10FeatureForOK.pkl')
+        self.LABELS = ['Fist', 'Index Up', 'OK', 'Open_palm', 'Peace','Rock','Shaka','Thumbs Down','Thumbs Up', 'Three']
+        # Image viewer settings
+        self.images_folder = r"C:\Users\Pinga\Downloads\P\Images_For_Gestures"
+        self.image_files = []
+        self.current_image_index = 0
+        self.current_image = None
+        self.original_image = None
+        
+        # Image transformation settings
+        self.zoom_factor = 1.0
+        self.brightness_factor = 1.0
+        self.pan_x = 0
+        self.pan_y = 0
+        
+        # Display settings - Match the fixed frame sizes
+        self.display_width = 1000
+        self.display_height = 600
+        self.camera_width = 640
+        self.camera_height = 300
+        
+        # Gesture control
+        self.last_action_time = 0
+        self.action_cooldown = 0.7
+        self.gesture_history = deque(maxlen=8)
+        
+        # Camera settings
+        self.camera_enabled = True
+        self.camera_capture = None
+        
+        GESTURE_QUEUE_SIZE = 9
+        self.gesture_queues = {
+            'Left': deque(maxlen=GESTURE_QUEUE_SIZE),
+            'Right': deque(maxlen=GESTURE_QUEUE_SIZE)
+        }
+        # Initialize GUI
+        self.setup_gui()
+        self.load_images_from_folder()
+        
+        print("🖼️ ตัวแสดงภาพควบคุมด้วยปุ่มลัดและท่าทาง เริ่มต้นแล้ว!")
+        print(f"📁 โฟลเดอร์รูปภาพ: {self.images_folder}")
+        
+    def setup_gui(self):
+        """ตั้งค่าหน้าต่างหลัก - Setup the main GUI window"""
+        self.root = tk.Tk()
+        self.root.title("🖼️ ตัวแสดงภาพควบคุมด้วยปุ่มลัดและท่าทาง - Image Viewer with Hotkeys & Gestures")
+        self.root.geometry("1366x768")
+        self.root.configure(bg='black')
+        
+        # Bind keyboard shortcuts
+        self.root.bind('<KeyPress>', self.on_key_press)
+        self.root.focus_set()
+        
+        # Main container with proper grid layout
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(0, weight=3)  # Left side gets more space
+        self.root.grid_columnconfigure(1, weight=1)  # Right side for controls
+        
+        # Left panel for images and camera
+        left_panel = tk.Frame(self.root, bg='black')
+        left_panel.grid(row=0, column=0, sticky='nsew', padx=10, pady=10)
+        left_panel.grid_rowconfigure(0, weight=7)  # Main image gets most space
+        left_panel.grid_rowconfigure(1, weight=3)  # Camera gets less space
+        left_panel.grid_columnconfigure(0, weight=1)
+        
+        # Main image container
+        image_container = tk.Frame(left_panel, bg='gray10', relief=tk.RAISED, bd=2)
+        image_container.grid(row=0, column=0, sticky='nsew', pady=(0, 10))
+        image_container.grid_rowconfigure(1, weight=1)
+        image_container.grid_columnconfigure(0, weight=1)
+        
+        # Image title
+        self.image_title = tk.Label(image_container, text="📸 รูปภาพหลัก - Main Image Display", 
+                                   font=('Arial', 16, 'bold'), fg='white', bg='gray10')
+        self.image_title.grid(row=0, column=0, pady=10)
+        
+        # Image display area - Fixed size frame
+        image_display_frame = tk.Frame(image_container, bg='black', width=1000, height=600)
+        image_display_frame.grid(row=1, column=0, padx=20, pady=(0, 20))
+        image_display_frame.grid_propagate(False)  # Don't let children resize the frame
+        image_display_frame.grid_rowconfigure(0, weight=1)
+        image_display_frame.grid_columnconfigure(0, weight=1)
+        
+        # Image label inside the fixed frame
+        self.image_label = tk.Label(image_display_frame, bg='black')
+        self.image_label.grid(row=0, column=0, sticky='nsew')
+        
+        # Camera container
+        camera_container = tk.Frame(left_panel, bg='gray20', relief=tk.RAISED, bd=2)
+        camera_container.grid(row=1, column=0, sticky='nsew')
+        camera_container.grid_rowconfigure(1, weight=1)
+        camera_container.grid_columnconfigure(0, weight=1)
+        
+        # Camera title
+        self.camera_title = tk.Label(camera_container, text="📷 กล้องควบคุมท่าทาง - Gesture Camera", 
+                                    font=('Arial', 14, 'bold'), fg='white', bg='gray20')
+        self.camera_title.grid(row=0, column=0, pady=10)
+        
+        # Camera display area - Fixed size frame
+        camera_display_frame = tk.Frame(camera_container, bg='black', width=640, height=300)
+        camera_display_frame.grid(row=1, column=0, padx=20, pady=(0, 20))
+        camera_display_frame.grid_propagate(False)  # Don't let children resize the frame
+        camera_display_frame.grid_rowconfigure(0, weight=1)
+        camera_display_frame.grid_columnconfigure(0, weight=1)
+        
+        # Camera label inside the fixed frame
+        self.camera_label = tk.Label(camera_display_frame, bg='black')
+        self.camera_label.grid(row=0, column=0, sticky='nsew')
+        
+        # Right panel for controls
+        control_panel = tk.Frame(self.root, bg='gray20', width=380)
+        control_panel.grid(row=0, column=1, sticky='nsew', padx=(0, 10), pady=10)
+        control_panel.grid_propagate(False)
+        
+        
+        # Current image info
+        self.info_label = tk.Label(control_panel, text="ไม่มีรูปภาพ - No images loaded", 
+                                  font=('Arial', 12), fg='white', bg='gray20', wraplength=350)
+        self.info_label.pack(pady=10)
+ 
+
+        
+        # Image settings display
+        settings_frame = tk.LabelFrame(control_panel, text="⚙️ การตั้งค่าภาพ - Image Settings", 
+                                      font=('Arial', 12, 'bold'), fg='white', bg='gray20')
+        settings_frame.pack(fill=tk.X, pady=10, padx=10)
+        
+        self.zoom_label = tk.Label(settings_frame)
+        
+        
+        
+        # Current gesture display
+        self.gesture_label = tk.Label(control_panel, fg='yellow', bg='gray20', wraplength=350)
+        self.gesture_label.pack(pady=10)
+        
+        # Gesture controls info
+        gesture_frame = tk.LabelFrame(control_panel, text="📱 การควบคุมด้วยท่าทาง - Gesture Controls", 
+                                     font=('Arial', 11, 'bold'), fg='white', bg='gray20')
+        gesture_frame.pack(fill=tk.X, pady=10, padx=10)
+        
+
+        
+        # Hotkeys info
+        hotkey_frame = tk.LabelFrame(control_panel)
+        hotkey_frame.pack(fill=tk.X, pady=10, padx=10)
+        
+        hotkeys_info = [
+            "Q/ESC = ออก (Exit)",
+            "+/- = ซูม (Zoom)", 
+        ]
+        
+        for info in hotkeys_info:
+            info_label = tk.Label(hotkey_frame, text=info, font=('Arial', 9), 
+                                 fg='yellow', bg='gray20', anchor='w')
+            info_label.pack(fill=tk.X, pady=1)
+        
+        
+        
+        # Initialize camera off message
+        self.show_camera_off_message()
+    
+    def on_key_press(self, event):
+        """จัดการปุ่มลัด - Handle keyboard shortcuts"""
+        key = event.keysym.lower()
+        
+        # Exit keys
+        if key == 'q' or key == 'escape':
+            print("🔑 กดปุ่มออก - Exit key pressed")
+            self.exit_app()
+        
+        # Zoom controls
+        elif key == 'plus' or key == 'equal':
+            print("🔑 ซูมเข้า - Zoom in")
+            self.zoom_in()
+        elif key == 'minus':
+            print("🔑 ซูมออก - Zoom out")
+            self.zoom_out()
+    
+    def load_images_from_folder(self):
+        """โหลดรูปภาพจากโฟลเดอร์ - Load all images from the specified folder"""
+        if not os.path.exists(self.images_folder):
+            os.makedirs(self.images_folder)
+            print(f"📁 สร้างโฟลเดอร์: {self.images_folder}")
+        
+        # Supported image formats
+        extensions = ['*.jpg', '*.jpeg', '*.png', '*.bmp', '*.gif', '*.tiff']
+        self.image_files = []
+        
+        for extension in extensions:
+            self.image_files.extend(glob.glob(os.path.join(self.images_folder, extension)))
+        
+        self.image_files.sort()
+        
+        if self.image_files:
+            print(f"📸 พบรูปภาพ {len(self.image_files)} รูป")
+            self.current_image_index = 0
+            self.load_current_image()
+        else:
+            print("📁 ไม่พบรูปภาพในโฟลเดอร์")
+            self.info_label.config(text="ไม่มีรูปภาพในโฟลเดอร์ - No images in folder")
+            self.show_no_image_message()
+    
+    
+    def load_current_image(self):
+        """โหลดและแสดงรูปภาพปัจจุบัน - Load and display the current image"""
+        if not self.image_files:
+            self.show_no_image_message()
+            return
+        
+        try:
+            image_path = self.image_files[self.current_image_index]
+            self.original_image = PIL.Image.open(image_path)
+            
+            print(f"📸 โหลดรูป: {os.path.basename(image_path)} - ขนาด: {self.original_image.size}")
+            
+            # Reset transformations
+            self.zoom_factor = 1.0
+            
+            self.apply_transformations()
+            self.update_info_display()
+            
+        except Exception as e:
+            print(f"❌ ข้อผิดพลาดในการโหลดรูป: {e}")
+            self.show_no_image_message()
+    
+    def apply_transformations(self):
+        """ปรับแต่งภาพ - Apply zoom, brightness, and pan transformations to the image"""
+        if self.original_image is None:
+            return
+        
+        # Start with original image
+        img = self.original_image.copy()
+        
+        # Apply brightness first
+        if self.brightness_factor != 1.0:
+            enhancer = PIL.ImageEnhance.Brightness(img)
+            img = enhancer.enhance(self.brightness_factor)
+        
+        # Get original dimensions
+        orig_w, orig_h = img.size
+        
+        # Calculate base scale to fit image in display area
+        scale_w = self.display_width / orig_w
+        scale_h = self.display_height / orig_h
+        base_scale = min(scale_w, scale_h)  # Use smaller scale to fit entire image
+        
+        # Apply zoom on top of base scale
+        final_scale = base_scale * self.zoom_factor
+        
+        # Calculate new size
+        new_w = int(orig_w * final_scale)
+        new_h = int(orig_h * final_scale)
+        
+        # Resize image
+        img = img.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
+        
+        # Handle panning (cropping)
+        if self.pan_x != 0 or self.pan_y != 0:
+            # Calculate crop boundaries
+            left = max(0, self.pan_x)
+            top = max(0, self.pan_y)
+            right = min(new_w, left + self.display_width)
+            bottom = min(new_h, top + self.display_height)
+            
+            if right > left and bottom > top:
+                img = img.crop((left, top, right, bottom))
+        
+        # If image is smaller than display area, center it on black background
+        final_img = PIL.Image.new('RGB', (self.display_width, self.display_height), color='black')
+        
+        # Calculate position to center the image
+        img_w, img_h = img.size
+        paste_x = (self.display_width - img_w) // 2
+        paste_y = (self.display_height - img_h) // 2
+        
+        # Paste the image onto the black background
+        final_img.paste(img, (paste_x, paste_y))
+        
+        # Convert to PhotoImage and display
+        photo = PIL.ImageTk.PhotoImage(final_img)
+        self.image_label.config(image=photo)
+        self.image_label.image = photo
+        
+        self.current_image = final_img
+        self.update_settings_display()
+    
+    def update_camera_display(self, frame):
+        """อัปเดตการแสดงกล้อง - Update camera display"""
+        if frame is not None:
+            # Get frame dimensions
+            frame_h, frame_w = frame.shape[:2]
+            
+            # Calculate scale to fit camera display area
+            scale_w = self.camera_width / frame_w
+            scale_h = self.camera_height / frame_h
+            scale = min(scale_w, scale_h)
+            
+            # Calculate new size
+            new_w = int(frame_w * scale)
+            new_h = int(frame_h * scale)
+            
+            # Resize frame
+            frame_resized = cv2.resize(frame, (new_w, new_h))
+            frame_rgb = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
+            
+            # Create final image with black background
+            final_frame = np.zeros((self.camera_height, self.camera_width, 3), dtype=np.uint8)
+            
+            # Calculate position to center the frame
+            paste_x = (self.camera_width - new_w) // 2
+            paste_y = (self.camera_height - new_h) // 2
+            
+            # Paste the frame onto the black background
+            final_frame[paste_y:paste_y+new_h, paste_x:paste_x+new_w] = frame_rgb
+            
+            # Convert to PhotoImage
+            photo = PIL.ImageTk.PhotoImage(image=PIL.Image.fromarray(final_frame))
+            self.camera_label.config(image=photo)
+            self.camera_label.image = photo
+        else:
+            # Show "No Camera" message
+            self.show_camera_off_message()
+    
+    def update_info_display(self):
+        """อัปเดตข้อมูลรูปภาพ - Update the image info display"""
+        if self.image_files:
+            filename = os.path.basename(self.image_files[self.current_image_index])
+            thai_text = f"📸 รูปที่ {self.current_image_index + 1}/{len(self.image_files)}"
+            eng_text = f"Image {self.current_image_index + 1}/{len(self.image_files)}"
+            self.info_label.config(text=f"{thai_text}\n{eng_text}\n{filename}")
+        else:
+            self.info_label.config(text="ไม่มีรูปภาพ - No images loaded")
+    
+    def update_settings_display(self):
+        """อัปเดตการแสดงการตั้งค่า - Update the settings display"""
+        zoom_thai = f"ซูม: {int(self.zoom_factor * 100)}%"
+        zoom_eng = f"Zoom: {int(self.zoom_factor * 100)}%"
+        self.zoom_label.config(text=f"🔍 {zoom_thai} - {zoom_eng}")
+    
+    
+    def show_camera_off_message(self):
+        """แสดงข้อความเมื่อกล้องปิด - Show message when camera is off"""
+        # Create black image with message
+        img = PIL.Image.new('RGB', (self.camera_width, self.camera_height), color='black')
+        draw = PIL.ImageDraw.Draw(img)
+        
+        message = "กล้องปิด\nCamera OFF\n\nกด C เพื่อเปิด\nPress C to turn ON"
+        
+        try:
+            font = PIL.ImageFont.truetype("arial.ttf", 20)
+        except:
+            font = PIL.ImageFont.load_default()
+        
+        # Calculate text position (center)
+        bbox = draw.textbbox((0, 0), message, font=font)
+        text_width = bbox[2] - bbox[0]
+        text_height = bbox[3] - bbox[1]
+        
+        x = (self.camera_width - text_width) // 2
+        y = (self.camera_height - text_height) // 2
+        
+        draw.text((x, y), message, fill='white', font=font, align='center')
+        
+        # Convert to PhotoImage and display
+        photo = PIL.ImageTk.PhotoImage(img)
+        self.camera_label.config(image=photo)
+        self.camera_label.image = photo
+       
+    def zoom_in(self):
+        """ซูมเข้า - Zoom into the image"""
+        current_time = time.time()
+        if current_time - self.last_action_time > self.action_cooldown:
+            self.zoom_factor = min(5.0, self.zoom_factor * 1.2)
+            self.apply_transformations()
+            print(f"🔍 ซูมเข้า: {int(self.zoom_factor * 100)}%")
+            self.last_action_time = current_time
+    
+    def zoom_out(self):
+        """ซูมออก - Zoom out of the image"""
+        current_time = time.time()
+        if current_time - self.last_action_time > self.action_cooldown:
+            self.zoom_factor = max(0.2, self.zoom_factor / 1.2)
+            self.apply_transformations()
+            print(f"🔍 ซูมออก: {int(self.zoom_factor * 100)}%")
+            self.last_action_time = current_time
+    
+    
+    def start_gesture_control(self):
+        """เริ่มควบคุมท่าทาง - Start the gesture control camera loop"""
+        if not self.camera_enabled:
+            return
+            
+        # Try to open camera
+        try:
+            self.camera_capture = cv2.VideoCapture(0)
+            if not self.camera_capture.isOpened():
+                print("❌ ไม่สามารถเปิดกล้องได้ - Could not open camera")
+                self.camera_enabled = False
+                self.camera_title.config(text="📷 กล้องควบคุมท่าทาง - Gesture Camera (ERROR)", fg='red')
+                return
+            
+            # Set camera properties for better performance
+            self.camera_capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            self.camera_capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            self.camera_capture.set(cv2.CAP_PROP_FPS, 30)
+            
+            print("📷 เริ่มควบคุมท่าทาง... - Starting gesture control...")
+            
+        except Exception as e:
+            print(f"❌ ข้อผิดพลาดกล้อง - Camera error: {e}")
+            self.camera_enabled = False
+            self.camera_title.config(text="📷 กล้องควบคุมท่าทาง - Gesture Camera (ERROR)", fg='red')
+            return
+        
+        def process_camera():
+            if not self.camera_enabled or not self.camera_capture:
+                return
+                
+            try:
+                ret, frame = self.camera_capture.read()
+                if not ret:
+                    print("❌ ไม่สามารถอ่านเฟรมจากกล้อง - Cannot read frame from camera")
+                    return
+                
+                # Flip frame for mirror effect
+                frame = cv2.flip(frame, 1)
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                
+                # Process with MediaPipe
+                results = self.hands.process(frame_rgb)
+                
+                gesture = "unknown"
+                h, w, _ = frame.shape
+
+                if results.multi_hand_landmarks:
+                    hand_landmarks = results.multi_hand_landmarks[0]
+                    handedness = results.multi_handedness[0]
+
+                    landmark_list = []
+
+                    
+                    for lm in hand_landmarks.landmark:
+                        # Draw hand landmarks on frame
+                        landmark_list.extend([lm.x, lm.y, lm.z])
+                    
+        
+
+
+                    hand_label = handedness.classification[0].label  # 'Left' or 'Right'
+                    score = handedness.classification[0].score # confidence 
+                    target = np.array([landmark_list]) # [x,y,z,...,x,y,z] 63 จาก 21 จุด จุดละ 3 แกน
+
+                    gesture = self.LABELS[self.MODEL.predict(target)[0]]
+
+                    if gesture == 'Open_palm':
+                        self.zoom_in()
+                    elif gesture == 'Fist':
+                        self.zoom_out()
+
+                 
+
+                    # เพิ่ม gesture ลง queue ฝั่งนั้น
+                    self.gesture_queues[hand_label].append(gesture)
+                    # หา stable gesture จาก mode ใน queue
+                    try:
+                        stable_gesture = mode(self.gesture_queues[hand_label])
+                    except StatisticsError:
+                        stable_gesture = self.gesture_queues[hand_label][-1]
+
+
+                    cx = int(landmark_list[36] * w)
+                    cy = int(landmark_list[37] * h)
+                    self.mp_draw.draw_landmarks(frame, hand_landmarks, self.mp_hands.HAND_CONNECTIONS)
+                    cv2.putText(frame,f"{stable_gesture} : {hand_label} : {round(score,2)}", (cx - 50, cy - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                    
+                    # # Update gesture display with Thai
+                    gesture_names_thai = {
+                        'Open_palm': 'ฝ่ามือเปิด - OPEN PALM',
+                        'Fist': 'กำมือ - FIST',
+                        'Thumbs Up': 'นิ้วโป้งขึ้น - THUMBS UP',
+                        'Three': 'สามนิ้้ว - THREE DOWN',
+                        'Index Up': 'ชี้ขึ้น - INDEX UP',
+                        'Peace': 'สองนิ้ว - TWO FINGERS',
+                        'OK': 'โอเค - OK FINGERS',
+                        'Thumbs Down': 'นิ้วโป้งลง - Thumbs Down',
+                        'Rock': 'ร็อค - ROCK',
+                        'Shaka': 'ชากะ - SHAKA',
+                        'unknown': 'รอท่าทาง - WAITING'
+                    }
+                    
+                    gesture_text = f"🔍 {gesture_names_thai.get(stable_gesture, 'รอท่าทาง - WAITING')}"
+                    self.gesture_label.config(text=gesture_text)
+                
+
+                # Update camera display in GUI
+                self.update_camera_display(frame)
+                
+            except Exception as e:
+                print(f"❌ ข้อผิดพลาดประมวลผลกล้อง - Camera processing error: {e}")
+            
+            # Schedule next frame processing
+            if self.camera_enabled and self.camera_capture:
+                self.root.after(33, process_camera)  # ~30 FPS
+        
+        # Start processing
+        process_camera()
+    
+    def run(self):
+        """เริ่มโปรแกรม - Run the application"""
+        print("🖼️ เริ่มตัวแสดงภาพควบคุมด้วยปุ่มลัดและท่าทาง... - Starting Image Viewer...")
+        
+        # Start gesture control if camera is enabled
+        if self.camera_enabled:
+            self.root.after(1000, self.start_gesture_control)  # Start after 1 second
+        
+        # Start GUI main loop
+        self.root.mainloop()
+
+def main():
+    print("🖼️ ตัวแสดงภาพควบคุมด้วยปุ่มลัดและท่าทาง - Image Viewer with Hotkeys & Gestures")
+    print("=" * 80)
+    print("🎯 ควบคุมตัวแสดงภาพด้วยปุ่มลัดและท่าทาง! - Control with hotkeys and gestures!")
+    print("📁 โฟลเดอร์เริ่มต้น - Default folder: Images_For_Gestures")
+    print("=" * 80)
+    print("⌨️ ปุ่มลัด - Hotkeys:")
+    print("   Q/ESC = ออก - Exit")
+    print("   +/= = ซูมเข้า - Zoom In")
+    print("   - = ซูมออก - Zoom Out")
+    print("=" * 80)
+    print("   🖐️ ท่าทาง - Gestures:")
+    print("   🖐️ ฝ่ามือเปิด = ซูมเข้า - Open Palm = Zoom In")
+    print("   ✊ กำมือ = ซูมออก - Fist = Zoom Out")
+    print("=" * 80)
+    
+    try:
+        app = GestureImageViewer()
+        app.run()
+    except ImportError as e:
+        print(f"❌ ขาดไลบรารี - Missing dependencies: {e}")
+        print("💡 ติดตั้งด้วย - Install with: pip install opencv-python mediapipe pillow")
+    except Exception as e:
+        print(f"❌ ข้อผิดพลาด - Error: {e}")
+        import traceback
+        traceback.print_exc()
+
+if __name__ == "__main__":
+    main() 
